@@ -113,14 +113,11 @@ withDAPServerSocket ServerConfig {..} k = withSocketsDo $
 -- | Like 'runDAPServerWithLogger', but serves clients on a socket that the
 -- caller has already bound and set to listen, for example with
 -- 'withDAPServerSocket'. The 'host' and 'port' fields of the 'ServerConfig'
--- are not used.
+-- are not used. The caller owns the socket and must close it.
 --
--- Use this to bind port 0 and read the port that the OS chose (for example
--- with 'Network.Socket.socketPort') before any client connects. If a program
--- picks a free port and then passes it to the server, another socket can take
--- the port before the server binds it.
---
--- The caller owns the socket and must close it.
+-- So the caller knows the port before any client connects. If a program picks
+-- a free port and then passes it to the server, another socket can take the
+-- port before the server binds it.
 runDAPServerWithSocket
   :: LogAction IO DAPLog
   -> ServerConfig

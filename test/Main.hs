@@ -107,20 +107,17 @@ main = withServer $
 
       it "Should reply on the port that the OS chose for port 0" $ do
         withServerOnPortZero $ \boundPort ->
-          connect "127.0.0.1" (show boundPort) $ \(socket, _) -> do
-            h <- socketToHandle socket ReadWriteMode
-            hSetNewlineMode h NewlineMode { inputNL = CRLF, outputNL = CRLF }
-            flip finally (hClose h) $ do
-              send h
-                [ "command" .= ("initialize" :: String)
-                , "seq"     .= (1 :: Int)
-                , "type"    .= ("request" :: String)
-                ]
-              shouldReceive h
-                [ "request_seq" .= (1 :: Int)
-                , "command"     .= ("initialize" :: String)
-                , "type"        .= ("response" :: String)
-                ]
+          withClientHandle "127.0.0.1" boundPort $ \h -> do
+            send h
+              [ "command" .= ("initialize" :: String)
+              , "seq"     .= (1 :: Int)
+              , "type"    .= ("request" :: String)
+              ]
+            shouldReceive h
+              [ "request_seq" .= (1 :: Int)
+              , "command"     .= ("initialize" :: String)
+              , "type"        .= ("response" :: String)
+              ]
 
 -- | Mock server communication, used in test runner
 --
@@ -198,16 +195,23 @@ testConfig = config
 --
 withNewClient :: (Handle -> IO ()) -> IO ()
 withNewClient continue = flip catch exceptionHandler $
-  connect testHost (show testPort) $ \(socket, _) -> do
-    h <- socketToHandle socket ReadWriteMode
-    hSetNewlineMode h NewlineMode { inputNL = CRLF, outputNL = CRLF }
-    continue h `finally` hClose h
+  withClientHandle testHost testPort continue
       where
         exceptionHandler :: SomeException -> IO ()
         exceptionHandler _ = do
           threadDelay 100
           putStrLn "Retrying connection..."
           withNewClient continue
+
+-- | Connects to a server and gives the test a handle that speaks the DAP
+-- line format. The handle is closed when the test ends.
+--
+withClientHandle :: String -> Int -> (Handle -> IO a) -> IO a
+withClientHandle clientHost clientPort continue =
+  connect clientHost (show clientPort) $ \(socket, _) -> do
+    h <- socketToHandle socket ReadWriteMode
+    hSetNewlineMode h NewlineMode { inputNL = CRLF, outputNL = CRLF }
+    continue h `finally` hClose h
 
 -- | Helper to send JSON payloads to the server
 --
