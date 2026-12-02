@@ -20,11 +20,13 @@
 module DAP.Server
   ( runDAPServer
   , runDAPServerWithLogger
+  , runDAPServerWithSocket
+  , withDAPServerSocket
   , readPayload
   , TerminateServer(..)
   ) where
 ----------------------------------------------------------------------------
-import           Control.Monad              ( when )
+import           Control.Monad              ( when, forever )
 import           Control.Concurrent         ( ThreadId, myThreadId, throwTo )
 import           Control.Concurrent.MVar    ( newMVar )
 import           Control.Concurrent.STM     ( newTVarIO )
@@ -42,8 +44,8 @@ import           Data.Aeson.Encode.Pretty   ( encodePretty )
 import           Data.ByteString            ( ByteString )
 import           Data.Char                  ( isDigit )
 import           Data.IORef                 ( newIORef )
-import           Network.Simple.TCP         ( serve, HostPreference(Host) )
-import           Network.Socket             ( socketToHandle, withSocketsDo, SockAddr )
+import           Network.Simple.TCP         ( acceptFork, listen, HostPreference(Host) )
+import           Network.Socket             ( socketToHandle, socketPort, withSocketsDo, SockAddr, Socket )
 import           System.IO                  ( hClose, hSetNewlineMode, Handle, Newline(CRLF)
                                             , NewlineMode(NewlineMode, outputNL, inputNL)
                                             , IOMode(ReadWriteMode) )
@@ -93,19 +95,65 @@ runDAPServerWithLogger
   -> (ReverseRequestResponse -> Adaptor app () ())
   -- ^ A function to receive reverse-request-responses from DAP clients
   -> IO ()
-runDAPServerWithLogger rawLogAction serverConfig@ServerConfig {..} communicate ackResp = withSocketsDo $ do
+runDAPServerWithLogger rawLogAction serverConfig communicate ackResp =
+  withDAPServerSocket serverConfig $ \listenSocket ->
+    runDAPServerWithSocket rawLogAction serverConfig listenSocket communicate ackResp
+
+-- | Binds a socket to the 'host' and 'port' of the 'ServerConfig', listens on
+-- it, and runs the action with it. The socket is closed when the action ends.
+-- 'runDAPServerWithLogger' binds its socket with this function.
+--
+-- With port 0 the OS chooses a free port. Read it with
+-- 'Network.Socket.socketPort', then pass the socket to
+-- 'runDAPServerWithSocket'.
+withDAPServerSocket :: ServerConfig -> (Socket -> IO a) -> IO a
+withDAPServerSocket ServerConfig {..} k = withSocketsDo $
+  listen (Host host) (show port) (k . fst)
+
+-- | Like 'runDAPServerWithLogger', but serves clients on a socket that the
+-- caller has already bound and set to listen, for example with
+-- 'withDAPServerSocket'. The 'host' and 'port' fields of the 'ServerConfig'
+-- are not used.
+--
+-- Use this to bind port 0 and read the port that the OS chose (for example
+-- with 'Network.Socket.socketPort') before any client connects. If a program
+-- picks a free port and then passes it to the server, another socket can take
+-- the port before the server binds it.
+--
+-- The caller owns the socket and must close it.
+runDAPServerWithSocket
+  :: LogAction IO DAPLog
+  -> ServerConfig
+  -- ^ Top-level Server configuration, global across all debug sessions
+  -> Socket
+  -- ^ A bound socket that listens for connections
+  -> (Command -> Adaptor app Request ())
+  -- ^ A function to facilitate communication between DAP clients, debug adaptors and debuggers
+  -> (ReverseRequestResponse -> Adaptor app () ())
+  -- ^ A function to receive reverse-request-responses from DAP clients
+  -> IO ()
+runDAPServerWithSocket rawLogAction serverConfig@ServerConfig {..} listenSocket communicate ackResp = do
   let logAction = cfilter (\msg -> if debugLogging then True else severity msg /= DEBUG) rawLogAction
-  logAction <& (mkDebugMessage $ (T.pack ("Running DAP server on " <> show port <> "...")))
+  boundPort <- socketPort listenSocket
+  logAction <& (mkDebugMessage $ (T.pack ("Running DAP server on " <> show boundPort <> "...")))
   appStore <- newTVarIO mempty
   mainThread <- myThreadId
   let
-    server = serve (Host host) (show port) $ \(socket, address) -> do
+    handleClient (socket, address) = do
       logAction <& mkDebugMessage (T.pack ("TCP connection established from " ++ show address))
       handle <- socketToHandle socket ReadWriteMode
       hSetNewlineMode handle NewlineMode { inputNL = CRLF, outputNL = CRLF }
       adaptorStateMVar <- initAdaptorState logAction handle address appStore serverConfig
       serviceClient communicate ackResp adaptorStateMVar
         `catch` exceptionHandler logAction handle address debugLogging mainThread
+    -- The same loop as in 'Network.Simple.TCP.serve': if one connection
+    -- fails before we accept it, keep serving the next ones.
+    server = forever $
+      void (acceptFork listenSocket handleClient) `catch` \(e :: SomeException) ->
+        case fromException e of
+          Just (SomeAsyncException _) -> throwIO e
+          Nothing -> logAction <& GenericMessage ERROR
+            (T.pack ("Exception when accepting a connection: " <> show e))
   server `catch` \(SomeAsyncException e) ->
     case fromException $ toException e of
       Just TerminateServer -> exitWith ExitSuccess
