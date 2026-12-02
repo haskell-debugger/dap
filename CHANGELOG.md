@@ -1,5 +1,14 @@
 # Revision history for dap
 
+## Unreleased
+
+* Add `runDAPServerWithSocket`, which serves clients on a socket that the
+  caller has already bound, and `withDAPServerSocket`, which binds that socket
+  in the same way as `runDAPServerWithLogger`. With them, a server can bind
+  port 0 and report the port that the OS chose.
+* `runDAPServerWithLogger` now logs "Running DAP server on ..." after it binds
+  the socket, not before.
+
 ## 0.8.0.0 -- 2026-09-16
 
 * Fix continueArgumentsSingleThread DAP conformance

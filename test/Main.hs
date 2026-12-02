@@ -25,11 +25,12 @@ import           Control.Concurrent.Async
 import           Control.Exception
 import qualified Data.ByteString.Lazy.Char8 as BL8 ( hPutStrLn )
 import           Network.Simple.TCP         hiding (send)
-import           Network.Socket             (socketToHandle)
+import           Network.Socket             (socketPort, socketToHandle)
 import           System.IO
 import           Data.String.Conversions
 import           Test.Hspec
 ----------------------------------------------------------------------------
+import           DAP.Log                    (LogAction(..))
 import           DAP.Utils
 import           DAP.Types
 import           DAP.Event
@@ -102,6 +103,22 @@ main = withServer $
               , "event"    .= ("stopped" :: String)
               ]
 
+    describe "Should serve clients on a socket that the caller binds" $ do
+
+      it "Should reply on the port that the OS chose for port 0" $ do
+        withServerOnPortZero $ \boundPort ->
+          withClientHandle "127.0.0.1" boundPort $ \h -> do
+            send h
+              [ "command" .= ("initialize" :: String)
+              , "seq"     .= (1 :: Int)
+              , "type"    .= ("request" :: String)
+              ]
+            shouldReceive h
+              [ "request_seq" .= (1 :: Int)
+              , "command"     .= ("initialize" :: String)
+              , "type"        .= ("response" :: String)
+              ]
+
 -- | Mock server communication, used in test runner
 --
 mockServerTalk
@@ -130,7 +147,30 @@ testHost = "localhost"
 withServer :: IO () -> IO ()
 withServer test = withAsync server (const test)
   where
-    server = runDAPServer config mockServerTalk
+    server = runDAPServer testConfig mockServerTalk
+
+-- | Binds port 0 on the loopback address, runs a server on that socket in a
+-- thread, and gives the port that the OS chose to the test. The socket
+-- listens before the test starts, so the client does not have to retry.
+-- If the server thread fails, the test fails too, so it does not wait forever.
+withServerOnPortZero :: (Int -> IO a) -> IO a
+withServerOnPortZero test =
+  withDAPServerSocket portZeroConfig $ \listenSocket -> do
+    boundPort <- socketPort listenSocket
+    let quietLogger = LogAction (\_ -> pure ())
+        server = runDAPServerWithSocket quietLogger portZeroConfig listenSocket
+                   mockServerTalk (const (pure ()))
+    withAsync server $ \serverThread -> do
+      link serverThread
+      test (fromIntegral boundPort)
+  where
+    portZeroConfig = testConfig { host = "127.0.0.1", port = 0 }
+
+-- | Server configuration shared by the test servers
+--
+testConfig :: ServerConfig
+testConfig = config
+  where
     sc = defaultCapabilities
       { supportsConfigurationDoneRequest      = True
       , supportsHitConditionalBreakpoints     = True
@@ -155,16 +195,23 @@ withServer test = withAsync server (const test)
 --
 withNewClient :: (Handle -> IO ()) -> IO ()
 withNewClient continue = flip catch exceptionHandler $
-  connect testHost (show testPort) $ \(socket, _) -> do
-    h <- socketToHandle socket ReadWriteMode
-    hSetNewlineMode h NewlineMode { inputNL = CRLF, outputNL = CRLF }
-    continue h `finally` hClose h
+  withClientHandle testHost testPort continue
       where
         exceptionHandler :: SomeException -> IO ()
         exceptionHandler _ = do
           threadDelay 100
           putStrLn "Retrying connection..."
           withNewClient continue
+
+-- | Connects to a server and gives the test a handle that speaks the DAP
+-- line format. The handle is closed when the test ends.
+--
+withClientHandle :: String -> Int -> (Handle -> IO a) -> IO a
+withClientHandle clientHost clientPort continue =
+  connect clientHost (show clientPort) $ \(socket, _) -> do
+    h <- socketToHandle socket ReadWriteMode
+    hSetNewlineMode h NewlineMode { inputNL = CRLF, outputNL = CRLF }
+    continue h `finally` hClose h
 
 -- | Helper to send JSON payloads to the server
 --
