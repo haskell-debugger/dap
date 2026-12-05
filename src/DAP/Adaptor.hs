@@ -62,8 +62,8 @@ module DAP.Adaptor
   , getClientCapabilities
   ) where
 ----------------------------------------------------------------------------
-import           Control.Concurrent.Lifted  ( fork, killThread )
-import           Control.Exception          ( throwIO )
+import           Control.Concurrent         ( forkIO, killThread )
+import           Control.Exception          ( mask, throwIO )
 import           Control.Concurrent.STM     ( atomically, readTVarIO, modifyTVar' )
 import           Control.Monad              ( when, unless )
 import           Control.Monad.Except       ( runExceptT, throwError, mapExceptT )
@@ -73,7 +73,7 @@ import           Control.Monad.Reader       ( asks, ask, runReaderT, withReaderT
 import           Data.Aeson                 ( FromJSON, Result (..), fromJSON )
 import           Data.Aeson.Encode.Pretty   ( encodePretty )
 import           Data.Aeson.Types           ( object, Key, KeyValue((.=)), ToJSON )
-import           Data.IORef                 ( readIORef, writeIORef )
+import           Data.IORef                 ( readIORef, writeIORef, atomicModifyIORef' )
 import           Data.Text                  ( unpack, pack )
 import           Network.Socket             ( SockAddr )
 import           System.IO                  ( Handle )
@@ -146,11 +146,6 @@ getDebugSessionId = do
       let err = "No Debug Session has started"
       sendError (ErrorMessage (pack err)) Nothing
 ----------------------------------------------------------------------------
-setDebugSessionId :: SessionId -> Adaptor app request ()
-setDebugSessionId session = do
-  var <- asks sessionId
-  liftIO $ writeIORef var (Just session)
-----------------------------------------------------------------------------
 registerNewDebugSession
   :: SessionId
   -> app
@@ -175,14 +170,18 @@ registerNewDebugSession
 registerNewDebugSession k v debuggerConcurrentActions = do
   store <- asks appStore
   lcl <- ask
+  sessionIdRef <- asks sessionId
   let lcl' = lcl { request = () }
-  let emptyState = AdaptorState MessageTypeEvent []
-  debuggerThreadState <- liftIO $
-    DebuggerThreadState
-      <$> sequence [fork $ action (runAdaptorPoly lcl' emptyState) | action <- debuggerConcurrentActions]
-  liftIO . atomically $ modifyTVar' store (H.insert k (debuggerThreadState, v))
+      emptyState = AdaptorState MessageTypeEvent []
+  -- Masked so that an asynchronous exception can't leave started threads
+  -- unregistered, which would make them unreachable for 'destroyDebugSession'.
+  liftIO $ mask $ \restore -> do
+    debuggerThreads <- traverse
+      (\action -> forkIO $ restore $ action (runAdaptorPoly lcl' emptyState))
+      debuggerConcurrentActions
+    atomically $ modifyTVar' store (H.insert k (DebuggerThreadState debuggerThreads, v))
+    writeIORef sessionIdRef (Just k)
   logInfo $ T.pack $ "Registered new debug session: " <> unpack k
-  setDebugSessionId k
 
 ----------------------------------------------------------------------------
 updateDebugSession :: (app -> app) -> Adaptor app request ()
@@ -213,17 +212,27 @@ getDebugSessionWithThreadIdAndSessionId = do
             ]
       sendError (ErrorMessage (pack err)) Nothing
 ----------------------------------------------------------------------------
--- | Whenever a debug Session ends (cleanly or otherwise) this function
--- will remove the local debugger communication state from the global state
+-- | Removes local debugger communication state and stops its associated threads.
+-- Safe to call when no debug session is registered or it has already been destroyed.
+-- Afterwards the connection no longer has a debug session, so it can't destroy
+-- a session registered later under the same 'SessionId' by another connection.
 ----------------------------------------------------------------------------
 destroyDebugSession :: Adaptor app request ()
 destroyDebugSession = do
-  (sessionId, DebuggerThreadState {..}, _) <- getDebugSessionWithThreadIdAndSessionId
-  store <- getAppStore
-  liftIO $ do
-    mapM_ killThread debuggerThreads
-    atomically $ modifyTVar' store (H.delete sessionId)
-  logInfo $ T.pack $ "SessionId " <> unpack sessionId <> " ended"
+  sessionIdRef <- asks sessionId
+  maybeSessionId <- liftIO $ atomicModifyIORef' sessionIdRef (\current -> (Nothing, current))
+  case maybeSessionId of
+    Nothing -> pure ()
+    Just sessionId -> do
+      store <- getAppStore
+      maybeSession <- liftIO $ H.lookup sessionId <$> readTVarIO store
+      case maybeSession of
+        Nothing -> pure ()
+        Just (DebuggerThreadState {..}, _) -> do
+          liftIO $ do
+            mapM_ killThread debuggerThreads
+            atomically $ modifyTVar' store (H.delete sessionId)
+          logInfo $ T.pack $ "SessionId " <> unpack sessionId <> " ended"
 ----------------------------------------------------------------------------
 getAppStore :: Adaptor app request (AppStore app)
 getAppStore = asks appStore
