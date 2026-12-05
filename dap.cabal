@@ -33,7 +33,6 @@ library
     base                 < 5,
     bytestring           >= 0.11.4 && < 0.13,
     containers           >= 0.6.5  && < 0.9,
-    lifted-base          >= 0.2.3  && < 0.3,
     monad-control        >= 1.0.3  && < 1.1,
     mtl                  >= 2.2.2  && < 2.4,
     network              >= 3.1.2  && < 3.3,
@@ -76,7 +75,6 @@ test-suite tests
     , base               < 5
     , bytestring
     , containers
-    , lifted-base
     , monad-control
     , hspec              < 2.12
     , mtl

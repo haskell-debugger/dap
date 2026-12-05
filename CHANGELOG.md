@@ -1,5 +1,12 @@
 # Revision history for dap
 
+## Unreleased
+
+* Destroy the debug session when a client connection ends for any reason,
+  including malformed requests and I/O errors (#42)
+* `destroyDebugSession` no longer fails when the connection has no debug
+  session or it was already destroyed; it is now a no-op in those cases
+
 ## 0.8.0.0 -- 2026-09-16
 
 * Fix continueArgumentsSingleThread DAP conformance

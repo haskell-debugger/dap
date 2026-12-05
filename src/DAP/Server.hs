@@ -35,7 +35,8 @@ import           Control.Exception          ( Exception
                                             , catch
                                             , fromException
                                             , toException
-                                            , throwIO )
+                                            , throwIO
+                                            , try )
 import           Control.Monad              ( void )
 import           Data.Aeson                 ( decodeStrict, eitherDecode, Value, FromJSON, Result (..), fromJSON )
 import           Data.Aeson.Encode.Pretty   ( encodePretty )
@@ -105,7 +106,7 @@ runDAPServerWithLogger rawLogAction serverConfig@ServerConfig {..} communicate a
       hSetNewlineMode handle NewlineMode { inputNL = CRLF, outputNL = CRLF }
       adaptorStateMVar <- initAdaptorState logAction handle address appStore serverConfig
       serviceClient communicate ackResp adaptorStateMVar
-        `catch` exceptionHandler logAction handle address debugLogging mainThread
+        `catch` exceptionHandler logAction handle address debugLogging mainThread adaptorStateMVar
   server `catch` \(SomeAsyncException e) ->
     case fromException $ toException e of
       Just TerminateServer -> exitWith ExitSuccess
@@ -161,8 +162,27 @@ serviceClient communicate ackResp lcl = do
 ----------------------------------------------------------------------------
 -- | Handle exceptions from client threads, parse and log accordingly.
 -- Detects if client failed with `TerminateServer` and kills the server accordingly by sending an exception to the main thread.
-exceptionHandler :: LogAction IO DAPLog -> Handle -> SockAddr -> Bool -> ThreadId -> SomeException -> IO ()
-exceptionHandler logAction handle address shouldLog serverThread (e :: SomeException) = do
+exceptionHandler
+  :: LogAction IO DAPLog
+  -> Handle
+  -> SockAddr
+  -> Bool
+  -> ThreadId
+  -> AdaptorLocal app ()
+  -> SomeException
+  -> IO ()
+exceptionHandler logAction handle address shouldLog serverThread adaptorLocal (e :: SomeException) = do
+  cleanupResult <- try $
+    runAdaptorPoly adaptorLocal (AdaptorState MessageTypeEvent []) destroyDebugSession
+  case cleanupResult of
+    Left cleanupException
+      | Just (_ :: SomeAsyncException) <- fromException cleanupException ->
+          throwIO cleanupException
+      | otherwise ->
+          logger logAction ERROR address Nothing
+            $ withBraces
+            $ T.pack ("Failed to destroy debug session: " <> show cleanupException)
+    Right () -> pure ()
   let
     dumpError
       | Just TerminateServer      <- fromException e
